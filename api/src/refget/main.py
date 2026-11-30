@@ -31,7 +31,6 @@ from cachetools import LFUCache
 from fastapi import FastAPI, Header, HTTPException, Request, Path
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from indexed_zstd import IndexedZstdFile
 from pydantic import BeforeValidator, Field, HttpUrl
@@ -106,8 +105,7 @@ DB.Open(
     INDEXDBPATH, False, no_create=True, no_wait=True, truncate=False, dbm="HashDBM"
 ).OrDie()
 
-# Maximum number of (uncompressed) bytes to read per loop iteration. Also
-# controls the minimum response size to start compressing the response.
+# Maximum number of uncompressed bytes to read per loop iteration.
 CHUNKSIZE = 128 * 1024
 
 # Version of this app. This is not the protocol version
@@ -116,7 +114,11 @@ SERVICEVERSION = "1.0.2"
 # Refget media type
 REFGET_MEDIA_TYPE = "text/vnd.ga4gh.refget.v2.0.0+plain; charset=us-ascii"
 MAX_COORDINATE = (2**32) - 1
-SEQUENCE_ERRORS: dict[int | str, dict] = {
+SEQUENCE_RESPONSES: dict[int | str, dict] = {
+    206: {
+        "description": "Partial sequence returned for a byte Range",
+        "headers": {"Content-Range": {"schema": {"type": "string"}}},
+    },
     400: {"description": "Malformed coordinates or Range header"},
     404: {"description": "Sequence ID not found"},
     416: {"description": "Requested interval is not satisfiable"},
@@ -202,8 +204,6 @@ async def request_validation_exception_handler(
 ################################################################################
 # Middleware
 ################################################################################
-app.add_middleware(GZipMiddleware, minimum_size=2 * CHUNKSIZE, compresslevel=1)
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -211,6 +211,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Accept-Ranges", "Content-Range"],
 )
 
 Instrumentator(excluded_handlers=["/metrics"]).instrument(
@@ -355,37 +356,38 @@ def get_record(qid: str) -> Tuple[str, int, int, str, str, bool]:
     return (path, seqstart_i, seqlength_i, name, md5, is_circular)
 
 
-def parse_range(range_raw_line: str) -> Tuple[int, int | None]:
-    """
-    Parse the Range header, return (start, end).
-    Does not support multiple ranges (e.g. "Range: bytes=0-50, 100-150").
-    A range like "100-" is valid and will return (100, None).
-    """
-
-    try:
-        unit, ranges_str = range_raw_line.split("=", maxsplit=1)
-    except ValueError:
+def parse_range(range_raw_line: str) -> tuple[int | None, int | None]:
+    """Parse one inclusive byte Range, with an optional end or suffix length."""
+    matches = re.fullmatch(
+        r"bytes=([0-9]*)-([0-9]*)", range_raw_line.strip(" \t"), re.IGNORECASE
+    )
+    if matches is None or not any(matches.groups()):
         LOG.info("Client sent invalid range header: %s", range_raw_line)
         raise HTTPException(status_code=400, detail="Invalid 'Range' header")
-    if unit != "bytes":
-        LOG.info("Client sent invalid range header: %s", range_raw_line)
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid unit for 'Range' header. Only 'bytes' ranges are supported.",
-        )
 
-    matches = re.match(r"^(\d+)-(\d+)?$", ranges_str)
+    try:
+        start = int(matches[1].lstrip("0") or "0") if matches[1] else None
+        end = int(matches[2].lstrip("0") or "0") if matches[2] else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid 'Range' header") from error
 
-    if matches is None:
-        LOG.info("Client sent invalid range header: %s", range_raw_line)
-        raise HTTPException(status_code=400, detail="Invalid 'Range' header.")
+    return start, end
 
-    start = int(matches[1])
-    end = None
-    if matches[2] is not None:
-        end = int(matches[2])
 
-    return (start, end)
+def resolve_range(
+    start: int | None, end: int | None, length: int
+) -> tuple[int, int]:
+    """Resolve an inclusive byte Range to in-bounds half-open coordinates."""
+    if start is None and end is not None and end > 0 and length > 0:
+        return max(0, length - end), length
+    if start is None or start >= length or (end is not None and end >= length):
+        LOG.info("Client sent byte range outside sequence bounds: %s-%s", start, end)
+        raise HTTPException(status_code=400, detail="Byte range is outside the sequence")
+    if end is None:
+        return start, length
+    if end < start:
+        raise HTTPException(status_code=416, detail="Byte range has start > end")
+    return start, end + 1
 
 
 _is_hex = re.compile("^[0-9a-fA-F]+$").search
@@ -526,19 +528,19 @@ async def service_info() -> RefgetServiceInfo:
 @app.get(
     "/sequence/{qid}",
     response_model=str,
-    responses=SEQUENCE_ERRORS,
+    responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 @app.head(
     "/sequence/{qid}",
     response_model=str,
-    responses=SEQUENCE_ERRORS,
+    responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 @app.options(
     "/sequence/{qid}",
     response_model=str,
-    responses=SEQUENCE_ERRORS,
+    responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 async def sequence(
@@ -584,31 +586,14 @@ async def sequence(
     # 416 Range Not Satisfiable
     # 501: not implemented
 
-    if range_header is not None:
-        if start is not None or end is not None:
-            LOG.info("Invalid client query with range and start/end")
-            raise HTTPException(
-                status_code=400,
-                detail="Range request and start/end parameters are mutually exclusive",
-            )
-        start, end = parse_range(range_header)
-
-        # In the following code, we don't want to care where this comes from.
-        # But for the range header, the end is inclusive, for refget, the end
-        # parameter is exclusive. Make this match the parameter semantic.
-        if end is not None:
-            end = end + 1
-
-        # Cannot support circular requests with range. But can only test this if start & end are defined
-        if start and end and start > end:
-            LOG.info("Invalid client query with start > end")
-            raise HTTPException(
-                status_code=416,
-                detail="Range request has start > end. Circular requests not supported as a range header",
-            )
-
-    if start is None:
-        start = 0
+    query_slice = start is not None or end is not None
+    if range_header is not None and query_slice:
+        LOG.info("Invalid client query with range and start/end")
+        raise HTTPException(
+            status_code=400,
+            detail="Range request and start/end parameters are mutually exclusive",
+        )
+    byte_range = parse_range(range_header) if range_header is not None else None
 
     sha_id = id_to_sha(qid)
     if sha_id is None:
@@ -618,8 +603,18 @@ async def sequence(
     # Fetch data
     path, seqstart, seqlength, _, _, is_circular = get_record(sha_id)
 
-    # Treat range constraints
-    if start > seqlength or (range_header is not None and start == seqlength):
+    headers = {"Accept-Ranges": "none" if query_slice else "bytes"}
+    status_code = 200
+    if byte_range is not None:
+        start, end = resolve_range(*byte_range, seqlength)
+        if start != 0 or end != seqlength:
+            status_code = 206
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{seqlength}"
+            headers["Content-Length"] = str(end - start)
+
+    if start is None:
+        start = 0
+    if start > seqlength:
         LOG.info("Invalid client query with start > end of sequence")
         # Should be 422, but spec forces 400
         raise HTTPException(
@@ -630,10 +625,7 @@ async def sequence(
         end = seqlength
 
     # Validate the identifier and coordinate bounds before returning an empty range.
-    if start == end:
-        return PlainTextResponse("", media_type=REFGET_MEDIA_TYPE)
-
-    if range_header is None and end > seqlength:
+    if end > seqlength:
         raise HTTPException(
             status_code=416,
             detail="Requested end is beyond end of sequence",
@@ -657,20 +649,18 @@ async def sequence(
             regions.append((seqstart, end))
         total_seqlength = sum(region[1] for region in regions)
     else:
-        seqstart += start
-        seqlength -= start
-        end = end - start
-        seqlength = min(seqlength, end)
-        regions = [(seqstart, seqlength)]
-        total_seqlength = seqlength
+        total_seqlength = end - start
+        regions = [(seqstart + start, total_seqlength)]
 
     if total_seqlength == 0:
-        return PlainTextResponse("", media_type=REFGET_MEDIA_TYPE)
+        return PlainTextResponse("", headers=headers, media_type=REFGET_MEDIA_TYPE)
 
     if request.method == "HEAD":
+        headers["Content-Length"] = str(total_seqlength)
         return PlainTextResponse(
             content=None,
-            headers={"content-length": str(total_seqlength)},
+            status_code=status_code,
+            headers=headers,
             media_type=REFGET_MEDIA_TYPE,
         )
     if request.method == "OPTIONS":
@@ -705,7 +695,9 @@ async def sequence(
         start, length = regions[0]
         content = read_zstd(filehandle, start, length)
 
-    return StreamingResponse(content, media_type=REFGET_MEDIA_TYPE)
+    return StreamingResponse(
+        content, status_code=status_code, headers=headers, media_type=REFGET_MEDIA_TYPE
+    )
 
 
 # sequence metadata

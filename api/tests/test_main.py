@@ -159,8 +159,10 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=0-39"},
     )
-    # should be 206, but spec forces 200
-    assert response.status_code == 200
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 0-39/4641652"
+    assert response.headers["content-length"] == "40"
+    assert "content-encoding" not in response.headers
     assert len(response.text) == 40
     assert response.text == "AGCTTTTCATTCTGACTGCAACGGGCAATATGTCTCTGTG"
 
@@ -169,17 +171,16 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=5000000-"},
     )
-    # should be 416, but again, spec forces 400
     assert response.status_code == 400
-    checklog(caplog, "INFO", "Invalid client query with start > end of sequence")
+    checklog(caplog, "INFO", "Client sent byte range outside sequence bounds")
 
     # get with open end
     response = client.get(
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=4641600-"},
     )
-    # should be 206
-    assert response.status_code == 200
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 4641600-4641651/4641652"
     assert len(response.text) == 52
     assert response.text == "TGATATTGAAAAAAATATCACCAAATAAAAAACGCCTTAGTAAGTATTTTTC"
 
@@ -188,7 +189,7 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=0-0"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 206
     assert len(response.text) == 1
     assert response.text == "A"
 
@@ -197,8 +198,7 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=0-1"},
     )
-    # should be 206
-    assert response.status_code == 200
+    assert response.status_code == 206
     assert len(response.text) == 2
     assert response.text == "AG"
 
@@ -210,13 +210,14 @@ def test_read_range(caplog):
     assert response.status_code == 400
     checklog(caplog, "INFO", "Client sent invalid range header")
 
-    # legal but not supported
+    # suffix range
     response = client.get(
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=-5"},
     )
-    assert response.status_code == 400
-    checklog(caplog, "INFO", "Client sent invalid range header")
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 4641647-4641651/4641652"
+    assert response.text == "TTTTC"
 
     # legal but not supported
     response = client.get(
@@ -263,9 +264,8 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         headers={"Range": "bytes=5000000-"},
     )
-    # should be 416, but again, spec forces 400
     assert response.status_code == 400
-    checklog(caplog, "INFO", "Invalid client query with start > end of sequence")
+    checklog(caplog, "INFO", "Client sent byte range outside sequence bounds")
 
     # remove https log message for next test
     checklog(caplog, "INFO", "400", "httpx")
@@ -287,6 +287,7 @@ def test_read_range(caplog):
     assert response.status_code == 200
     assert len(response.text) == 10
     assert response.text == "AGCTTTTCAT"
+    assert response.headers["accept-ranges"] == "none"
 
     # Read part of sequence starting from 1
     response = client.get(
@@ -337,7 +338,7 @@ def test_read_range(caplog):
     )
     assert response.text == "AGTATTTTTC"
     assert len(response.text) == 10
-    assert response.status_code == 200
+    assert response.status_code == 206
 
     # Fetch with start and end outside sequence
     response = client.get(
@@ -434,15 +435,36 @@ def test_malformed_coordinates_return_400(coordinate, value):
 
 
 def test_range_end_exceeding_uint32_parses_without_a_query_coordinate_limit():
-    assert refget.main.parse_range("bytes=0-4294967296") == (0, 4294967296)
+    byte_range = refget.main.parse_range("bytes=4294967296-4294967296")
+    assert refget.main.resolve_range(*byte_range, 4294967298) == (4294967296, 4294967297)
 
 
-def test_range_start_at_sequence_length_returns_400():
+@pytest.mark.parametrize("range_header", ["bytes=21-", "bytes=19-21", "bytes=-0"])
+def test_range_outside_sequence_returns_400(range_header):
     response = client.get(
         "/sequence/0b49cb6558b97aea58066cbb482c6790",
-        headers={"Range": "bytes=21-"},
+        headers={"Range": range_header},
     )
     assert response.status_code == 400
+
+
+def test_adjacent_reversed_range_returns_416():
+    response = client.get(
+        "/sequence/0b49cb6558b97aea58066cbb482c6790",
+        headers={"Range": "bytes=10-9"},
+    )
+    assert response.status_code == 416
+
+
+@pytest.mark.parametrize("range_header", ["bytes=0-20", "bytes=-30"])
+def test_range_covering_entire_sequence_returns_200(range_header):
+    response = client.get(
+        "/sequence/0b49cb6558b97aea58066cbb482c6790",
+        headers={"Range": range_header},
+    )
+    assert response.status_code == 200
+    assert "content-range" not in response.headers
+    assert len(response.content) == 21
 
 
 @pytest.mark.parametrize("range_header", ["bytes=0-1", ""])
