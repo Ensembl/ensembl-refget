@@ -50,24 +50,20 @@ def index_with_circular_chromosome(tmp_path_factory):
     db.Close().OrDie()
 
 
-def checklog(caplog, level, match, loggername="uvicorn"):
-    assert caplog.records is not None and len(caplog.records) > 0
-
-    record = caplog.records.pop(0)
-    while record.name is not loggername and len(caplog.records) > 0:
-        record = caplog.records.pop(0)
-
-    assert record.levelname == level
-    assert match in record.message
+def checklog(caplog, level, match, loggername=None):
+    assert any(
+        record.levelname == level
+        and match in record.message
+        and (loggername is None or record.name == loggername)
+        for record in caplog.records
+    )
 
 
 def test_lifecycle(caplog):
     with TestClient(app) as client:
         response = client.get("/")
         assert response.status_code == 200
-    checklog(caplog, "INFO", "Logging configured. Refget version", "")
-    while len(caplog.records) > 0:
-        caplog.records.pop(0)
+        checklog(caplog, "INFO", "Logging configured. Refget version", "uvicorn")
 
 
 def test_read_main():
@@ -148,6 +144,21 @@ def test_read_seq(caplog):
     response = client.get("/sequence/Ak0PoG9e-Jeq0V-b9lU6ryZk4Xjhta3A")
     assert response.status_code == 200
     assert len(response.text) == 21
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "MD5:0B49CB6558B97AEA58066CBB482C6790",
+        "trunc512:024D0FA06F5EF897AAD15F9BF6553AAF2664E178E1B5ADC0",
+        "ga4gh:SQ.Ak0PoG9e-Jeq0V-b9lU6ryZk4Xjhta3A",
+    ],
+)
+def test_checksum_prefix_preserves_lookup(identifier):
+    bare = client.get("/sequence/0b49cb6558b97aea58066cbb482c6790")
+    response = client.get(f"/sequence/{identifier}")
+    assert response.status_code == 200
+    assert response.content == bare.content
 
 
 # Test reading parts of a sequence with query parameters or the range header
@@ -266,9 +277,6 @@ def test_read_range(caplog):
     )
     assert response.status_code == 400
     checklog(caplog, "INFO", "Client sent byte range outside sequence bounds")
-
-    # remove https log message for next test
-    checklog(caplog, "INFO", "400", "httpx")
 
     # Set both range header and query params, status 400 as per spec
     response = client.get(

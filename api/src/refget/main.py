@@ -482,36 +482,23 @@ def resolve_range(
 _is_hex = re.compile("^[0-9a-fA-F]+$").search
 
 
-def id_to_sha(qid: str):
+def id_to_sha(qid: str) -> str | None:
     """
     Return a sha (TRUNC512) type query. If given an MD5 query id, will do a
     lookup for the SHA id.
     """
 
-    if len(qid) == 48 and _is_hex(qid):
-        return qid.lower()
-    if len(qid) == 32 and _is_hex(qid):
-        qid = qid.lower()
-        record = DB.Get(qid.encode())
-        if record is None:
-            return None
-        return record.decode("utf-8")
-
-    namespace = "ga4gh"
+    namespace = None
     if ":" in qid:
-        namespace, query = qid.split(":", maxsplit=1)
-        qid = query
+        prefix, qid = qid.split(":", maxsplit=1)
+        namespace = prefix.lower()
 
-    namespace = namespace.lower()
-
-    if namespace == "trunc512" and len(qid) == 48 and _is_hex(qid):
-        return qid
-    if namespace == "md5" and len(qid) == 32 and _is_hex(qid):
-        record = DB.Get(qid.encode())
-        if record is None:
-            return None
-        return record.decode("utf-8")
-    if namespace == "ga4gh" and (len(qid) == 32 or len(qid) == 35):
+    if namespace in (None, "trunc512") and len(qid) == 48 and _is_hex(qid):
+        return qid.lower()
+    if namespace in (None, "md5") and len(qid) == 32 and _is_hex(qid):
+        record = DB.Get(qid.lower().encode())
+        return record.decode("utf-8") if record is not None else None
+    if namespace in (None, "ga4gh") and len(qid) in (32, 35):
         return ga4gh_to_sha(qid)
 
     return None
