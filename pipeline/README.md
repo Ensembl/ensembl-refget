@@ -58,9 +58,10 @@ Running the nextflow pipeline will generate data for one or more genomes.
 Currently, the path to the `genomes.py` script from the Ensembl production
 metadata API must be provided (please see below).
 
-The FASTA dump scripts keep only uppercase ASCII letters in sequence data.
-To regenerate existing data with this normalization, use a fresh output
-directory and build a new index from the regenerated files.
+This rollout assumes the existing FASTA inputs were canonical, with sequence
+data consisting of uppercase ASCII letters. Reuse the existing sequence files
+and checksums. The FASTA dump scripts apply this normalization when generating
+new sequence files.
 
 A config file for the DB connections must be provided. It must be JSON and
 should look like this:
@@ -171,17 +172,28 @@ The command lines below provide examples assuming you are as impatient as the au
 document and want to maximise the I/O performance by using `/dev/shm`. Feel free to use another
 device of your liking though.
 
+Run the indexer commands from the `pipeline/indexer` directory.
+
 ### To create the index
 The command below will create the index file `indexdb.tkh`, using genome-looking directories
 within `path-to-data`.
 
-   python create_indexdb.py -dbfile /dev/shm/indexdb.tkh --datadir /path-to-data
+    python create_indexdb.py --dbfile /dev/shm/indexdb.tkh --datadir /path-to-data
 
 ### To update an existing index
-The procedure and command is exactly as per creating the index (see above).
-If `/dev/shm/indexdb.tkh` exists, `create_indexdb.py` will update it with contents found
-in the given `path-to-data`.
 
-> [!IMPORTANT]
-> Do not forget to copy or move the new index into its most appropriate location.
+Use normal delta index updates to collect aliases during the rollout. Start
+with a working copy of the current index and pass one or more genome directory
+names as positional arguments. For a single directory, set `GENOME_UUID` to
+its name under `--datadir`.
+
+    python create_indexdb.py --dbfile /dev/shm/indexdb.tkh --datadir /path-to-data "$GENOME_UUID"
+
+When an imported record has a checksum already in the index, the indexer
+keeps the existing names and adds any name from the delta. Deploy the updated
+index with access to the sequence files referenced by the imported records.
+
+Defer the historical alias backfill. A later pass over the historical
+`.hashes` files can recover names the old index overwrote while reusing the
+existing sequence files and checksums.
 
