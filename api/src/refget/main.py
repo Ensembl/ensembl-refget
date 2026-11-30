@@ -34,7 +34,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from indexed_zstd import IndexedZstdFile
-from pydantic import BeforeValidator, HttpUrl
+from pydantic import BeforeValidator, Field, HttpUrl
 from prometheus_fastapi_instrumentator import Instrumentator
 from starlette.config import Config
 from starlette.middleware.cors import CORSMiddleware
@@ -116,19 +116,24 @@ SERVICEVERSION = "1.0.2"
 # Refget media type
 REFGET_MEDIA_TYPE = "text/vnd.ga4gh.refget.v2.0.0+plain; charset=us-ascii"
 MAX_COORDINATE = (2**32) - 1
+SEQUENCE_ERRORS: dict[int | str, dict] = {
+    400: {"description": "Malformed coordinates or Range header"},
+    404: {"description": "Sequence ID not found"},
+    416: {"description": "Requested interval is not satisfiable"},
+    "4XX": {"description": "Other client error"},
+}
 
 
 def validate_coordinate(value: object) -> int:
     """Parse an unsigned 32-bit integer without accepting numeric coercions."""
-    if not isinstance(value, str) or re.fullmatch(r"\d+", value) is None:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
         raise ValueError("Coordinate must be an unsigned integer")
-    coordinate = int(value)
-    if coordinate > MAX_COORDINATE:
-        raise ValueError("Coordinate exceeds the unsigned 32-bit limit")
-    return coordinate
+    return int(value)
 
 
-Coordinate = Annotated[int, BeforeValidator(validate_coordinate)]
+Coordinate = Annotated[
+    int, Field(ge=0, le=MAX_COORDINATE), BeforeValidator(validate_coordinate)
+]
 
 MOUNTPATH = config("MOUNTPATH", default="/")
 DEBUG: bool = config("DEBUG", cast=bool, default=False)
@@ -380,10 +385,6 @@ def parse_range(range_raw_line: str) -> Tuple[int, int | None]:
     if matches[2] is not None:
         end = int(matches[2])
 
-    if start > MAX_COORDINATE or (end is not None and end > MAX_COORDINATE):
-        LOG.info("Client sent range coordinate exceeding uint32: %s", range_raw_line)
-        raise HTTPException(status_code=400, detail="Range coordinate exceeds limit")
-
     return (start, end)
 
 
@@ -525,16 +526,19 @@ async def service_info() -> RefgetServiceInfo:
 @app.get(
     "/sequence/{qid}",
     response_model=str,
+    responses=SEQUENCE_ERRORS,
     tags=["Sequence retrieval"],
 )
 @app.head(
     "/sequence/{qid}",
     response_model=str,
+    responses=SEQUENCE_ERRORS,
     tags=["Sequence retrieval"],
 )
 @app.options(
     "/sequence/{qid}",
     response_model=str,
+    responses=SEQUENCE_ERRORS,
     tags=["Sequence retrieval"],
 )
 async def sequence(
@@ -580,7 +584,7 @@ async def sequence(
     # 416 Range Not Satisfiable
     # 501: not implemented
 
-    if range_header:
+    if range_header is not None:
         if start is not None or end is not None:
             LOG.info("Invalid client query with range and start/end")
             raise HTTPException(
@@ -615,7 +619,7 @@ async def sequence(
     path, seqstart, seqlength, _, _, is_circular = get_record(sha_id)
 
     # Treat range constraints
-    if start > seqlength:
+    if start > seqlength or (range_header is not None and start == seqlength):
         LOG.info("Invalid client query with start > end of sequence")
         # Should be 422, but spec forces 400
         raise HTTPException(
@@ -629,14 +633,10 @@ async def sequence(
     if start == end:
         return PlainTextResponse("", media_type=REFGET_MEDIA_TYPE)
 
-    if (
-        range_header is None
-        and not is_circular
-        and (end > seqlength or start > end)
-    ):
+    if range_header is None and end > seqlength:
         raise HTTPException(
             status_code=416,
-            detail="Requested range is not satisfiable for a linear sequence",
+            detail="Requested end is beyond end of sequence",
         )
 
     # Refget encodes circular locations as start > end i.e. range goes through the
@@ -644,18 +644,17 @@ async def sequence(
     #
     # 1). start to sequence length
     # 2). 0 to end
-    if start > end or (is_circular and range_header is None and end > seqlength):
+    if start > end:
         if not is_circular:
             raise HTTPException(
                 status_code=416,
                 detail="Requested range is not satisfiable for a linear sequence",
             )
 
-        wrapped_end = end % seqlength
         regions = [((seqstart + start), (seqlength - start))]
         # End of 0 is a no-op
-        if wrapped_end != 0:
-            regions.append((seqstart, wrapped_end))
+        if end != 0:
+            regions.append((seqstart, end))
         total_seqlength = sum(region[1] for region in regions)
     else:
         seqstart += start

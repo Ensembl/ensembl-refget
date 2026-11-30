@@ -17,7 +17,9 @@ import os
 import refget
 import logging
 import hashlib
+import shutil
 import pytest
+import tkrzw
 from importlib import reload
 
 os.environ["INDEXDBPATH"] = "./testdata/indexdb.tkh"
@@ -30,18 +32,22 @@ from refget.main import app
 client = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def mark_test_chromosome_circular(monkeypatch):
-    """The bundled chromosome is used by the suite as its circular fixture."""
-    original_get_record = refget.main.get_record
-
-    def get_record_with_circular_chromosome(qid):
-        record = original_get_record(qid)
-        if record[4] == "482a2b04485ec8c4b5f4eaba2c2002da":
-            return (*record[:5], True)
-        return record
-
-    monkeypatch.setattr(refget.main, "get_record", get_record_with_circular_chromosome)
+@pytest.fixture(scope="module", autouse=True)
+def index_with_circular_chromosome(tmp_path_factory):
+    """Add topology to a copy of the legacy fixture index."""
+    path = tmp_path_factory.mktemp("index") / "indexdb.tkh"
+    shutil.copyfile(refget.main.INDEXDBPATH, path)
+    db = tkrzw.DBM()
+    db.Open(str(path), True, dbm="HashDBM").OrDie()
+    key = db.Get(b"482a2b04485ec8c4b5f4eaba2c2002da")
+    record = db.Get(key).split(b"\t")
+    db.Set(key, b"\t".join([*record[:5], b"1"])).OrDie()
+    db.Close().OrDie()
+    db.Open(str(path), False, dbm="HashDBM").OrDie()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(refget.main, "DB", db)
+        yield
+    db.Close().OrDie()
 
 
 def checklog(caplog, level, match, loggername="uvicorn"):
@@ -314,7 +320,7 @@ def test_read_range(caplog):
         "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
         params={"start": -10, "end": 0},
     )
-    assert response.status_code == 422
+    assert response.status_code == 400
 
     # Circular regions can not be fetched with a range header
     response = client.get(
@@ -373,8 +379,6 @@ def test_read_range(caplog):
 @pytest.mark.parametrize(
     ("params", "expected_length"),
     [
-        ({"start": 4640704, "end": 4641902}, 1198),
-        ({"start": 4641103, "end": 4641892}, 789),
         ({"start": 4641103, "end": 240}, 789),
         ({"start": 4640704, "end": 4641652}, 948),
         ({"end": 240}, 240),
@@ -391,16 +395,23 @@ def test_circular_ranges_across_origin(params, expected_length):
     assert response.status_code == 200
     assert len(response.text) == expected_length
 
-    if end > sequence_length or start > end:
-        wrapped_end = end % sequence_length
+    if start > end:
         tail = client.get(
             f"/sequence/{sequence_id}",
             params={"start": start, "end": sequence_length},
         )
         head = client.get(
-            f"/sequence/{sequence_id}", params={"start": 0, "end": wrapped_end}
+            f"/sequence/{sequence_id}", params={"start": 0, "end": end}
         )
         assert response.text == tail.text + head.text
+
+
+def test_circular_end_beyond_sequence_returns_416():
+    response = client.get(
+        "/sequence/482a2b04485ec8c4b5f4eaba2c2002da",
+        params={"start": 4641103, "end": 4641892},
+    )
+    assert response.status_code == 416
 
 
 @pytest.mark.parametrize(
@@ -422,19 +433,24 @@ def test_malformed_coordinates_return_400(coordinate, value):
     assert response.status_code == 400
 
 
-def test_range_coordinate_exceeding_uint32_returns_400():
+def test_range_end_exceeding_uint32_parses_without_a_query_coordinate_limit():
+    assert refget.main.parse_range("bytes=0-4294967296") == (0, 4294967296)
+
+
+def test_range_start_at_sequence_length_returns_400():
     response = client.get(
         "/sequence/0b49cb6558b97aea58066cbb482c6790",
-        headers={"Range": "bytes=0-4294967296"},
+        headers={"Range": "bytes=21-"},
     )
     assert response.status_code == 400
 
 
-def test_explicit_zero_coordinate_conflicts_with_range_header():
+@pytest.mark.parametrize("range_header", ["bytes=0-1", ""])
+def test_explicit_zero_coordinate_conflicts_with_range_header(range_header):
     response = client.get(
         "/sequence/0b49cb6558b97aea58066cbb482c6790",
         params={"start": 0},
-        headers={"Range": "bytes=0-1"},
+        headers={"Range": range_header},
     )
     assert response.status_code == 400
 
