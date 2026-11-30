@@ -49,7 +49,7 @@ class Refget(BaseModel):
         description="Maximum length of sequence which may be requested using start and/or end query parameters",
     )
     algorithms: List[str]
-    identifier_types: Optional[List[str]] = None
+    identifier_types: List[str]
 
 
 class Organization(BaseModel):

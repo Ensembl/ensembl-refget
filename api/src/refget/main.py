@@ -17,6 +17,7 @@ limitations under the License.
 
 from __future__ import annotations
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from email.message import Message
 from pathlib import Path as OsPath
 from typing import Optional, Tuple, List
@@ -50,6 +51,7 @@ import tkrzw
 import uvicorn
 
 from refget.models import (
+    Alias,
     Metadata,
     Metadata1,
     Organization,
@@ -64,6 +66,17 @@ class FHCache(LFUCache):
         filename, file = super().popitem()
         file.close()
         return filename, file
+
+
+@dataclass(frozen=True)
+class SequenceRecord:
+    path: str
+    offset: int
+    length: int
+    name: str
+    md5: str
+    is_circular: bool
+    aliases_json: str | None
 
 
 # Refget server implementation
@@ -419,30 +432,29 @@ async def read_zstd(file: IndexedZstdFile, start: int, length: int):
         yield data
 
 
-def get_record(qid: str) -> Tuple[str, int, int, str, str, bool]:
-    """
-    Do a lookup for a SHA (TRUNC512) query id in the index database.
-    Returns a tuple containing the data for the entry.
-    """
-
+def get_record(qid: str) -> SequenceRecord:
+    """Look up a TRUNC512 digest in the index database."""
     record_b = DB.Get(qid.encode())
 
     if record_b is None:
         LOG.info("ID not found: %s", qid)
         raise HTTPException(status_code=404, detail="Sequence ID not found")
     record = record_b.decode("utf-8")
-    fields = record.split("\t")
-    path, seqstart, seqlength, name, md5 = fields[:5]
-    is_circular = fields[5].strip() == "1" if len(fields) > 5 else False
-
-    if md5 is None:
+    fields = record.split("\t", maxsplit=6)
+    if len(fields) < 5:
         LOG.error("Invalid record in index DB. qid=%s record=%s", qid, record)
         raise HTTPException(status_code=500, detail="Internal DB error")
 
-    seqstart_i = int(seqstart)
-    seqlength_i = int(seqlength)
-
-    return (path, seqstart_i, seqlength_i, name, md5, is_circular)
+    path, offset, length, name, md5 = fields[:5]
+    return SequenceRecord(
+        path=path,
+        offset=int(offset),
+        length=int(length),
+        name=name,
+        md5=md5,
+        is_circular=len(fields) > 5 and fields[5].strip() == "1",
+        aliases_json=fields[6] if len(fields) > 6 else None,
+    )
 
 
 def parse_range(range_raw_line: str) -> tuple[int | None, int | None]:
@@ -595,7 +607,11 @@ async def service_info(response: Response, accept: Accept = None) -> RefgetServi
     require_acceptable_media_type(accept, REFGET_JSON_MEDIA_TYPE, "application/json")
     response.headers["Vary"] = "Accept"
     return RefgetServiceInfo(
-        refget=Refget(circular_supported=True, algorithms=["md5", "ga4gh", "trunc512"]),
+        refget=Refget(
+            circular_supported=True,
+            algorithms=["md5", "ga4gh", "trunc512"],
+            identifier_types=[],
+        ),
         id="refget.infra.ebi.ac.uk",
         name="Refget server",
         type=ServiceType(group="org.ga4gh", artifact="refget", version="2.0.0"),
@@ -688,7 +704,8 @@ async def sequence(
         raise HTTPException(status_code=404, detail="Sequence ID not found")
 
     # Fetch data
-    path, seqstart, seqlength, _, _, is_circular = get_record(sha_id)
+    record = get_record(sha_id)
+    seqstart, seqlength = record.offset, record.length
 
     headers = {"Accept-Ranges": "none" if query_slice else "bytes", "Vary": "Accept"}
     status_code = 200
@@ -724,7 +741,7 @@ async def sequence(
     # 1). start to sequence length
     # 2). 0 to end
     if start > end:
-        if not is_circular:
+        if not record.is_circular:
             raise HTTPException(
                 status_code=416,
                 detail="Requested range is not satisfiable for a linear sequence",
@@ -755,7 +772,7 @@ async def sequence(
             headers={"allow": "OPTIONS, GET, HEAD"},
         )
 
-    filename = os.path.join(SEQPATH, path)
+    filename = os.path.join(SEQPATH, record.path)
 
     if filename in CACHE:
         filehandle = CACHE[filename]
@@ -813,18 +830,21 @@ async def metadata(qid: str, response: Response, accept: Accept = None) -> Metad
         LOG.info("ID not found: %s", qid)
         raise HTTPException(status_code=404, detail="Sequence ID not found")
 
-    _, _, seqlength, _, md5_id, _ = get_record(sha_id)
-
-    ga4gh_id = sha_to_ga4gh(sha_id)
+    record = get_record(sha_id)
+    names = json.loads(record.aliases_json) if record.aliases_json else [record.name]
 
     return Metadata(
         metadata=Metadata1(
             id=qid,
-            md5=md5_id,
+            md5=record.md5,
             trunc512=sha_id,
-            ga4gh=ga4gh_id,
-            length=seqlength,
-            aliases=[],
+            ga4gh=sha_to_ga4gh(sha_id),
+            length=record.length,
+            aliases=[
+                Alias(alias=name, naming_authority="ensembl")
+                for name in names
+                if name and name != "No data"
+            ],
         )
     )
 

@@ -17,6 +17,7 @@ import os
 import refget
 import logging
 import hashlib
+import json
 import shutil
 import pytest
 import tkrzw
@@ -41,7 +42,9 @@ def index_with_circular_chromosome(tmp_path_factory):
     db.Open(str(path), True, dbm="HashDBM").OrDie()
     key = db.Get(b"482a2b04485ec8c4b5f4eaba2c2002da")
     record = db.Get(key).split(b"\t")
-    db.Set(key, b"\t".join([*record[:5], b"1"])).OrDie()
+    names = [record[3].decode("utf-8"), "circular-reference-é"]
+    fields = [*record[:5], b"1", json.dumps(names).encode("ascii")]
+    db.Set(key, b"\t".join(fields)).OrDie()
     db.Close().OrDie()
     db.Open(str(path), False, dbm="HashDBM").OrDie()
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -85,7 +88,7 @@ def test_read_main():
         "refget": {
             "algorithms": ["md5", "ga4gh", "trunc512"],
             "circular_supported": True,
-            "identifier_types": None,
+            "identifier_types": [],
             "subsequence_limit": None,
         },
         "type": {"artifact": "refget", "group": "org.ga4gh", "version": "2.0.0"},
@@ -527,9 +530,13 @@ def test_unsatisfiable_linear_ranges_return_416(params):
 def test_read_meta():
     response = client.get("/sequence/482a2b04485ec8c4b5f4eaba2c2002da/metadata")
     assert response.status_code == 200
+    assert response.content.isascii()
     assert response.json() == {
         "metadata": {
-            "aliases": [],
+            "aliases": [
+                {"alias": "Chromosome", "naming_authority": "ensembl"},
+                {"alias": "circular-reference-é", "naming_authority": "ensembl"},
+            ],
             "ga4gh": "SQ.NjjHtoQ2gYdy2RVkAZBKURBiV7xp-8ZS",
             "id": "482a2b04485ec8c4b5f4eaba2c2002da",
             "length": 4641652,
@@ -544,7 +551,7 @@ def test_read_meta():
     assert response.status_code == 200
     assert response.json() == {
         "metadata": {
-            "aliases": [],
+            "aliases": [{"alias": "ACO59992", "naming_authority": "ensembl"}],
             "ga4gh": "SQ.Ak0PoG9e-Jeq0V-b9lU6ryZk4Xjhta3A",
             "id": "024d0fa06f5ef897aad15f9bf6553aaf2664e178e1b5adc0",
             "length": 21,
