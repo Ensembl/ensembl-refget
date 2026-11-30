@@ -17,18 +17,21 @@ limitations under the License.
 
 from __future__ import annotations
 from contextlib import asynccontextmanager
+from email.message import Message
 from pathlib import Path as OsPath
 from typing import Optional, Tuple, List
 from typing_extensions import Annotated
+from urllib.request import parse_http_list
 import base64
 import binascii
+import json
 import logging
 import os
 import re
 import resource
 
 from cachetools import LFUCache
-from fastapi import FastAPI, Header, HTTPException, Request, Path
+from fastapi import FastAPI, Header, HTTPException, Request, Path, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
@@ -111,19 +114,27 @@ CHUNKSIZE = 128 * 1024
 # Version of this app. This is not the protocol version
 SERVICEVERSION = "1.0.2"
 
-# Refget media type
+# Refget media types
 REFGET_MEDIA_TYPE = "text/vnd.ga4gh.refget.v2.0.0+plain; charset=us-ascii"
+REFGET_JSON_MEDIA_TYPE = "application/vnd.ga4gh.refget.v2.0.0+json; charset=us-ascii"
 MAX_COORDINATE = (2**32) - 1
 SEQUENCE_RESPONSES: dict[int | str, dict] = {
     206: {
         "description": "Partial sequence returned for a byte Range",
+        "content": {REFGET_MEDIA_TYPE: {"schema": {"type": "string"}}},
         "headers": {"Content-Range": {"schema": {"type": "string"}}},
     },
     400: {"description": "Malformed coordinates or Range header"},
     404: {"description": "Sequence ID not found"},
+    406: {"description": "Requested media type is not supported"},
     416: {"description": "Requested interval is not satisfiable"},
     "4XX": {"description": "Other client error"},
 }
+JSON_RESPONSES: dict[int | str, dict] = {
+    406: SEQUENCE_RESPONSES[406],
+    "4XX": SEQUENCE_RESPONSES["4XX"],
+}
+METADATA_RESPONSES = {404: SEQUENCE_RESPONSES[404], **JSON_RESPONSES}
 
 
 def validate_coordinate(value: object) -> int:
@@ -136,6 +147,20 @@ def validate_coordinate(value: object) -> int:
 Coordinate = Annotated[
     int, Field(ge=0, le=MAX_COORDINATE), BeforeValidator(validate_coordinate)
 ]
+Accept = Annotated[list[str] | None, Header()]
+
+
+class RefgetSequenceResponse(PlainTextResponse):
+    media_type = REFGET_MEDIA_TYPE
+
+
+class RefgetJSONResponse(JSONResponse):
+    media_type = REFGET_JSON_MEDIA_TYPE
+
+    def render(self, content: object) -> bytes:
+        return json.dumps(
+            content, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+        ).encode("ascii")
 
 MOUNTPATH = config("MOUNTPATH", default="/")
 DEBUG: bool = config("DEBUG", cast=bool, default=False)
@@ -196,8 +221,17 @@ async def request_validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     """Refget reports malformed request parameters as 400, rather than 422."""
-    return JSONResponse(
+    return RefgetJSONResponse(
         status_code=400, content={"detail": jsonable_encoder(exc.errors())}
+    )
+
+
+@app.exception_handler(HTTPException)
+async def refget_http_exception_handler(
+    request: Request, exc: HTTPException
+) -> JSONResponse:
+    return RefgetJSONResponse(
+        {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
     )
 
 
@@ -239,6 +273,61 @@ Instrumentator(excluded_handlers=["/metrics"]).instrument(
 ################################################################################
 # Helper methods / functions
 ################################################################################
+
+
+def require_acceptable_media_type(
+    accept: list[str] | None, media_type: str, generic_type: str
+) -> None:
+    """Accept the Refget media type, its generic alias, or a matching wildcard."""
+    if accept is None:
+        return
+
+    canonical_type = media_type.split(";", 1)[0]
+    specificity = {
+        "*/*": 0,
+        generic_type.split("/", 1)[0] + "/*": 1,
+        generic_type: 2,
+        canonical_type: 2,
+    }
+    best_match = (-1, 0, 0.0)
+    for item in parse_http_list(",".join(accept)):
+        message = Message()
+        message["Content-Type"] = item
+        if not (parsed := message.get_params()):
+            continue
+        media_range, *parameters = parsed
+        rank = specificity.get(media_range[0].lower())
+        if rank is None:
+            continue
+
+        matched_parameters = 0
+        quality: float | None = 1.0
+        for name, value in parameters:
+            if name == "q":
+                if not isinstance(value, str) or not re.fullmatch(
+                    r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", value
+                ):
+                    quality = 0.0
+                else:
+                    quality = float(value)
+                break
+            if (
+                name != "charset"
+                or not isinstance(value, str)
+                or value.lower() != "us-ascii"
+            ):
+                quality = None
+                break
+            matched_parameters += 1
+        if quality is not None:
+            best_match = max(best_match, (rank, matched_parameters, quality))
+
+    if best_match[2] == 0:
+        raise HTTPException(
+            status_code=406,
+            detail="Requested media type is not supported",
+            headers={"Vary": "Accept"},
+        )
 
 
 async def multi_read_zstd(file: IndexedZstdFile, requests: List[Tuple[int, int]]):
@@ -501,17 +590,23 @@ async def favicon():
 @app.get(
     "/sequence/service-info",
     response_model=RefgetServiceInfo,
+    response_class=RefgetJSONResponse,
+    responses=JSON_RESPONSES,
     tags=["Service info"],
 )
 @app.head(
     "/sequence/service-info",
     response_model=RefgetServiceInfo,
+    response_class=RefgetJSONResponse,
+    responses=JSON_RESPONSES,
     tags=["Service info"],
 )
-async def service_info() -> RefgetServiceInfo:
+async def service_info(response: Response, accept: Accept = None) -> RefgetServiceInfo:
     """
     Retrieve a RefgetServiceInfo describing the features this API deployment supports.
     """
+    require_acceptable_media_type(accept, REFGET_JSON_MEDIA_TYPE, "application/json")
+    response.headers["Vary"] = "Accept"
     return RefgetServiceInfo(
         refget=Refget(circular_supported=True, algorithms=["md5", "ga4gh", "trunc512"]),
         id="refget.infra.ebi.ac.uk",
@@ -528,12 +623,14 @@ async def service_info() -> RefgetServiceInfo:
 @app.get(
     "/sequence/{qid}",
     response_model=str,
+    response_class=RefgetSequenceResponse,
     responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 @app.head(
     "/sequence/{qid}",
     response_model=str,
+    response_class=RefgetSequenceResponse,
     responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
@@ -569,6 +666,7 @@ async def sequence(
     start: Optional[Coordinate] = None,
     end: Optional[Coordinate] = None,
     range_header: Optional[str] = Header(None, alias="Range"),
+    accept: Accept = None,
 ) -> StreamingResponse | PlainTextResponse:
     """
     Fetch and return sequence data for an identifier.
@@ -594,6 +692,8 @@ async def sequence(
             detail="Range request and start/end parameters are mutually exclusive",
         )
     byte_range = parse_range(range_header) if range_header is not None else None
+    if request.method != "OPTIONS":
+        require_acceptable_media_type(accept, REFGET_MEDIA_TYPE, "text/plain")
 
     sha_id = id_to_sha(qid)
     if sha_id is None:
@@ -603,7 +703,7 @@ async def sequence(
     # Fetch data
     path, seqstart, seqlength, _, _, is_circular = get_record(sha_id)
 
-    headers = {"Accept-Ranges": "none" if query_slice else "bytes"}
+    headers = {"Accept-Ranges": "none" if query_slice else "bytes", "Vary": "Accept"}
     status_code = 200
     if byte_range is not None:
         start, end = resolve_range(*byte_range, seqlength)
@@ -653,15 +753,14 @@ async def sequence(
         regions = [(seqstart + start, total_seqlength)]
 
     if total_seqlength == 0:
-        return PlainTextResponse("", headers=headers, media_type=REFGET_MEDIA_TYPE)
+        return RefgetSequenceResponse("", headers=headers)
 
     if request.method == "HEAD":
         headers["Content-Length"] = str(total_seqlength)
-        return PlainTextResponse(
+        return RefgetSequenceResponse(
             content=None,
             status_code=status_code,
             headers=headers,
-            media_type=REFGET_MEDIA_TYPE,
         )
     if request.method == "OPTIONS":
         return PlainTextResponse(
@@ -704,18 +803,24 @@ async def sequence(
 @app.get(
     "/sequence/{qid}/metadata",
     response_model=Metadata,
+    response_class=RefgetJSONResponse,
+    responses=METADATA_RESPONSES,
     tags=["Sequence metadata"],
 )
 @app.head(
     "/sequence/{qid}/metadata",
     response_model=Metadata,
+    response_class=RefgetJSONResponse,
+    responses=METADATA_RESPONSES,
     tags=["Sequence metadata"],
 )
-async def metadata(qid: str) -> Metadata:
+async def metadata(qid: str, response: Response, accept: Accept = None) -> Metadata:
     """
     Return aliases, length and available hash types for a query hash.
     """
 
+    require_acceptable_media_type(accept, REFGET_JSON_MEDIA_TYPE, "application/json")
+    response.headers["Vary"] = "Accept"
     sha_id = id_to_sha(qid)
     if sha_id is None:
         LOG.info("ID not found: %s", qid)

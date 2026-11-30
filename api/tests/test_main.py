@@ -552,6 +552,62 @@ def test_read_meta():
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize(
+    ("path", "media_type", "accept"),
+    [
+        (
+            "/sequence/0b49cb6558b97aea58066cbb482c6790",
+            refget.main.REFGET_MEDIA_TYPE,
+            "text/plain",
+        ),
+        (
+            "/sequence/0b49cb6558b97aea58066cbb482c6790",
+            refget.main.REFGET_MEDIA_TYPE,
+            'text/vnd.ga4gh.refget.v2.0.0+plain; charset="US-ASCII"',
+        ),
+        (
+            "/sequence/0b49cb6558b97aea58066cbb482c6790/metadata",
+            refget.main.REFGET_JSON_MEDIA_TYPE,
+            "application/json",
+        ),
+        (
+            "/sequence/service-info",
+            refget.main.REFGET_JSON_MEDIA_TYPE,
+            "application/vnd.ga4gh.refget.v2.0.0+json",
+        ),
+        (
+            "/sequence/service-info",
+            refget.main.REFGET_JSON_MEDIA_TYPE,
+            "text/plain, application/*;q=0.5",
+        ),
+    ],
+)
+def test_refget_media_types(path, media_type, accept):
+    response = client.get(path, headers={"Accept": accept})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == media_type
+    assert response.headers["vary"] == "Accept"
+
+
+@pytest.mark.parametrize(
+    ("path", "accept"),
+    [
+        ("/sequence/0b49cb6558b97aea58066cbb482c6790", "application/json"),
+        ("/sequence/0b49cb6558b97aea58066cbb482c6790", "text/plain;q=0, */*"),
+        (
+            "/sequence/0b49cb6558b97aea58066cbb482c6790/metadata",
+            "application/json; charset=iso-8859-1",
+        ),
+        ("/sequence/service-info", "text/plain"),
+    ],
+)
+def test_unsupported_accept_returns_406(path, accept):
+    response = client.get(path, headers={"Accept": accept})
+    assert response.status_code == 406
+    assert response.headers["content-type"] == refget.main.REFGET_JSON_MEDIA_TYPE
+    assert response.headers["vary"] == "Accept"
+
+
 def test_startup():
     os.environ["INDEXDBPATH"] = "./testdata/no-db"
     os.environ["SEQPATH"] = "./testdata/"
