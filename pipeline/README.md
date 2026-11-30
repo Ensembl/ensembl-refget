@@ -58,6 +58,10 @@ Running the nextflow pipeline will generate data for one or more genomes.
 Currently, the path to the `genomes.py` script from the Ensembl production
 metadata API must be provided (please see below).
 
+The FASTA dump scripts keep only uppercase ASCII letters in sequence data.
+To regenerate existing data with this normalization, use a fresh output
+directory and build a new index from the regenerated files.
+
 A config file for the DB connections must be provided. It must be JSON and
 should look like this:
 
