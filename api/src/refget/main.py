@@ -132,11 +132,6 @@ REFGET_MEDIA_TYPE = "text/vnd.ga4gh.refget.v2.0.0+plain; charset=us-ascii"
 REFGET_JSON_MEDIA_TYPE = "application/vnd.ga4gh.refget.v2.0.0+json; charset=us-ascii"
 MAX_COORDINATE = (2**32) - 1
 SEQUENCE_RESPONSES: dict[int | str, dict] = {
-    206: {
-        "description": "Partial sequence returned for a byte Range",
-        "content": {REFGET_MEDIA_TYPE: {"schema": {"type": "string"}}},
-        "headers": {"Content-Range": {"schema": {"type": "string"}}},
-    },
     400: {"description": "Malformed coordinates or Range header"},
     404: {"description": "Sequence ID not found"},
     406: {"description": "Requested media type is not supported"},
@@ -627,7 +622,14 @@ async def service_info(response: Response, accept: Accept = None) -> RefgetServi
     "/sequence/{qid}",
     response_model=str,
     response_class=RefgetSequenceResponse,
-    responses=SEQUENCE_RESPONSES,
+    responses={
+        **SEQUENCE_RESPONSES,
+        206: {
+            "description": "Partial sequence returned for a byte Range",
+            "content": {REFGET_MEDIA_TYPE: {"schema": {"type": "string"}}},
+            "headers": {"Content-Range": {"schema": {"type": "string"}}},
+        },
+    },
     tags=["Sequence retrieval"],
 )
 @app.head(
@@ -688,13 +690,15 @@ async def sequence(
     # 501: not implemented
 
     query_slice = start is not None or end is not None
-    if range_header is not None and query_slice:
-        LOG.info("Invalid client query with range and start/end")
-        raise HTTPException(
-            status_code=400,
-            detail="Range request and start/end parameters are mutually exclusive",
-        )
-    byte_range = parse_range(range_header) if range_header is not None else None
+    byte_range = None
+    if request.method == "GET" and range_header is not None:
+        if query_slice:
+            LOG.info("Invalid client query with range and start/end")
+            raise HTTPException(
+                status_code=400,
+                detail="Range request and start/end parameters are mutually exclusive",
+            )
+        byte_range = parse_range(range_header)
     if request.method != "OPTIONS":
         require_acceptable_media_type(accept, REFGET_MEDIA_TYPE, "text/plain")
 

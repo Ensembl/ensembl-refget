@@ -105,8 +105,6 @@ while (my $line = <$infh>) {
         $seq = undef;
         next;
     }
-    $line =~ s/[^A-Za-z]//g;
-    $line = uc $line;
     $len += length($line);
     $seq .= $line;
 }

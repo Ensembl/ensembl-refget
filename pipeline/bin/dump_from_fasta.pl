@@ -63,8 +63,6 @@ while (<$infh>) {
         $seq = undef;
         next;
     }
-    s/[^A-Za-z]//g;
-    $_ = uc $_;
     $len += length;
     $seq .= $_;
 }

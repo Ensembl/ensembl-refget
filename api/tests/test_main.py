@@ -21,6 +21,7 @@ import json
 import shutil
 import pytest
 import tkrzw
+from dataclasses import replace
 from importlib import reload
 
 os.environ["INDEXDBPATH"] = "./testdata/indexdb.tkh"
@@ -488,6 +489,27 @@ def test_explicit_zero_coordinate_conflicts_with_range_header(range_header):
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("method", "params", "range_header", "expected_length"),
+    [
+        ("HEAD", {}, "bytes=0-1", 21),
+        ("HEAD", {"start": 5}, "invalid", 16),
+        ("OPTIONS", {}, "invalid", 0),
+    ],
+)
+def test_non_get_requests_ignore_range(method, params, range_header, expected_length):
+    response = client.request(
+        method,
+        "/sequence/0b49cb6558b97aea58066cbb482c6790",
+        params=params,
+        headers={"Range": range_header},
+    )
+    assert response.status_code == 200
+    assert response.content == b""
+    assert "content-range" not in response.headers
+    assert int(response.headers["content-length"]) == expected_length
+
+
 def test_unknown_identifier_is_checked_before_empty_range():
     response = client.get(
         "/sequence/00000000000000000000000000000000",
@@ -565,6 +587,23 @@ def test_read_meta():
         "/sequence/024d0fa06f5ef897aad15f9bf6553aaf2664e178e1b5adc1/metadata"
     )
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("name", "aliases_json"),
+    [("", None), ("No data", None), ("ACO59992", "[]"), ("No data", '["", "No data"]')],
+)
+def test_metadata_returns_empty_alias_list(monkeypatch, name, aliases_json):
+    sequence_id = "024d0fa06f5ef897aad15f9bf6553aaf2664e178e1b5adc0"
+    record = replace(
+        refget.main.get_record(sequence_id), name=name, aliases_json=aliases_json
+    )
+    monkeypatch.setattr(refget.main, "get_record", lambda _: record)
+
+    response = client.get(f"/sequence/{sequence_id}/metadata")
+
+    assert response.status_code == 200
+    assert response.json()["metadata"]["aliases"] == []
 
 
 @pytest.mark.parametrize(
