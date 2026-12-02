@@ -17,30 +17,41 @@ limitations under the License.
 
 from __future__ import annotations
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from email.message import Message
 from pathlib import Path as OsPath
 from typing import Optional, Tuple, List
 from typing_extensions import Annotated
+from urllib.request import parse_http_list
 import base64
 import binascii
+import json
 import logging
 import os
 import re
 import resource
 
 from cachetools import LFUCache
-from fastapi import FastAPI, Header, HTTPException, Request, Path
-from fastapi.middleware.gzip import GZipMiddleware
+from fastapi import FastAPI, Header, HTTPException, Request, Path, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
 from indexed_zstd import IndexedZstdFile
-from pydantic import Field, HttpUrl
+from pydantic import BeforeValidator, Field, HttpUrl
 from prometheus_fastapi_instrumentator import Instrumentator
 from starlette.config import Config
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import StreamingResponse, PlainTextResponse, FileResponse
+from starlette.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 import tkrzw
 import uvicorn
 
 from refget.models import (
+    Alias,
     Metadata,
     Metadata1,
     Organization,
@@ -55,6 +66,17 @@ class FHCache(LFUCache):
         filename, file = super().popitem()
         file.close()
         return filename, file
+
+
+@dataclass(frozen=True)
+class SequenceRecord:
+    path: str
+    offset: int
+    length: int
+    name: str
+    md5: str
+    is_circular: bool
+    aliases_json: str | None
 
 
 # Refget server implementation
@@ -99,15 +121,54 @@ DB.Open(
     INDEXDBPATH, False, no_create=True, no_wait=True, truncate=False, dbm="HashDBM"
 ).OrDie()
 
-# Maximum number of (uncompressed) bytes to read per loop iteration. Also
-# controls the minimum response size to start compressing the response.
+# Maximum number of uncompressed bytes to read per loop iteration.
 CHUNKSIZE = 128 * 1024
 
 # Version of this app. This is not the protocol version
 SERVICEVERSION = "1.0.2"
 
-# Refget media type
+# Refget media types
 REFGET_MEDIA_TYPE = "text/vnd.ga4gh.refget.v2.0.0+plain; charset=us-ascii"
+REFGET_JSON_MEDIA_TYPE = "application/vnd.ga4gh.refget.v2.0.0+json; charset=us-ascii"
+MAX_COORDINATE = (2**32) - 1
+SEQUENCE_RESPONSES: dict[int | str, dict] = {
+    400: {"description": "Malformed coordinates or Range header"},
+    404: {"description": "Sequence ID not found"},
+    406: {"description": "Requested media type is not supported"},
+    416: {"description": "Requested interval is not satisfiable"},
+    "4XX": {"description": "Other client error"},
+}
+JSON_RESPONSES: dict[int | str, dict] = {
+    406: SEQUENCE_RESPONSES[406],
+    "4XX": SEQUENCE_RESPONSES["4XX"],
+}
+METADATA_RESPONSES = {404: SEQUENCE_RESPONSES[404], **JSON_RESPONSES}
+
+
+def validate_coordinate(value: object) -> int:
+    """Parse an unsigned 32-bit integer without accepting numeric coercions."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
+        raise ValueError("Coordinate must be an unsigned integer")
+    return int(value)
+
+
+Coordinate = Annotated[
+    int, Field(ge=0, le=MAX_COORDINATE), BeforeValidator(validate_coordinate)
+]
+Accept = Annotated[list[str] | None, Header()]
+
+
+class RefgetSequenceResponse(PlainTextResponse):
+    media_type = REFGET_MEDIA_TYPE
+
+
+class RefgetJSONResponse(JSONResponse):
+    media_type = REFGET_JSON_MEDIA_TYPE
+
+    def render(self, content: object) -> bytes:
+        return json.dumps(
+            content, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+        ).encode("ascii")
 
 MOUNTPATH = config("MOUNTPATH", default="/")
 DEBUG: bool = config("DEBUG", cast=bool, default=False)
@@ -163,11 +224,28 @@ app = FastAPI(
 )
 
 
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Refget reports malformed request parameters as 400, rather than 422."""
+    return RefgetJSONResponse(
+        status_code=400, content={"detail": jsonable_encoder(exc.errors())}
+    )
+
+
+@app.exception_handler(HTTPException)
+async def refget_http_exception_handler(
+    request: Request, exc: HTTPException
+) -> JSONResponse:
+    return RefgetJSONResponse(
+        {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+    )
+
+
 ################################################################################
 # Middleware
 ################################################################################
-app.add_middleware(GZipMiddleware, minimum_size=2 * CHUNKSIZE, compresslevel=1)
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -175,6 +253,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Accept-Ranges", "Content-Range"],
 )
 
 Instrumentator(excluded_handlers=["/metrics"]).instrument(
@@ -202,6 +281,61 @@ Instrumentator(excluded_handlers=["/metrics"]).instrument(
 ################################################################################
 # Helper methods / functions
 ################################################################################
+
+
+def require_acceptable_media_type(
+    accept: list[str] | None, media_type: str, generic_type: str
+) -> None:
+    """Accept the Refget media type, its generic alias, or a matching wildcard."""
+    if accept is None:
+        return
+
+    canonical_type = media_type.split(";", 1)[0]
+    specificity = {
+        "*/*": 0,
+        generic_type.split("/", 1)[0] + "/*": 1,
+        generic_type: 2,
+        canonical_type: 2,
+    }
+    best_match = (-1, 0, 0.0)
+    for item in parse_http_list(",".join(accept)):
+        message = Message()
+        message["Content-Type"] = item
+        if not (parsed := message.get_params()):
+            continue
+        media_range, *parameters = parsed
+        rank = specificity.get(media_range[0].lower())
+        if rank is None:
+            continue
+
+        matched_parameters = 0
+        quality: float | None = 1.0
+        for name, value in parameters:
+            if name == "q":
+                if not isinstance(value, str) or not re.fullmatch(
+                    r"(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", value
+                ):
+                    quality = 0.0
+                else:
+                    quality = float(value)
+                break
+            if (
+                name != "charset"
+                or not isinstance(value, str)
+                or value.lower() != "us-ascii"
+            ):
+                quality = None
+                break
+            matched_parameters += 1
+        if quality is not None:
+            best_match = max(best_match, (rank, matched_parameters, quality))
+
+    if best_match[2] == 0:
+        raise HTTPException(
+            status_code=406,
+            detail="Requested media type is not supported",
+            headers={"Vary": "Accept"},
+        )
 
 
 async def multi_read_zstd(file: IndexedZstdFile, requests: List[Tuple[int, int]]):
@@ -293,98 +427,85 @@ async def read_zstd(file: IndexedZstdFile, start: int, length: int):
         yield data
 
 
-def get_record(qid: str) -> Tuple[str, int, int, str, str, bool]:
-    """
-    Do a lookup for a SHA (TRUNC512) query id in the index database.
-    Returns a tuple containing the data for the entry.
-    """
-
+def get_record(qid: str) -> SequenceRecord:
+    """Look up a TRUNC512 digest in the index database."""
     record_b = DB.Get(qid.encode())
 
     if record_b is None:
         LOG.info("ID not found: %s", qid)
         raise HTTPException(status_code=404, detail="Sequence ID not found")
     record = record_b.decode("utf-8")
-    fields = record.split("\t")
-    path, seqstart, seqlength, name, md5 = fields[:5]
-    is_circular = fields[5].strip() == "1" if len(fields) > 5 else False
-
-    if md5 is None:
+    fields = record.split("\t", maxsplit=6)
+    if len(fields) < 5:
         LOG.error("Invalid record in index DB. qid=%s record=%s", qid, record)
         raise HTTPException(status_code=500, detail="Internal DB error")
 
-    seqstart_i = int(seqstart)
-    seqlength_i = int(seqlength)
+    path, offset, length, name, md5 = fields[:5]
+    return SequenceRecord(
+        path=path,
+        offset=int(offset),
+        length=int(length),
+        name=name,
+        md5=md5,
+        is_circular=len(fields) > 5 and fields[5].strip() == "1",
+        aliases_json=fields[6] if len(fields) > 6 else None,
+    )
 
-    return (path, seqstart_i, seqlength_i, name, md5, is_circular)
 
-
-def parse_range(range_raw_line: str) -> Tuple[int, int | None]:
-    """
-    Parse the Range header, return (start, end).
-    Does not support multiple ranges (e.g. "Range: bytes=0-50, 100-150").
-    A range like "100-" is valid and will return (100, None).
-    """
-
-    try:
-        unit, ranges_str = range_raw_line.split("=", maxsplit=1)
-    except ValueError:
+def parse_range(range_raw_line: str) -> tuple[int | None, int | None]:
+    """Parse one inclusive byte Range, with an optional end or suffix length."""
+    matches = re.fullmatch(
+        r"bytes=([0-9]*)-([0-9]*)", range_raw_line.strip(" \t"), re.IGNORECASE
+    )
+    if matches is None or not any(matches.groups()):
         LOG.info("Client sent invalid range header: %s", range_raw_line)
         raise HTTPException(status_code=400, detail="Invalid 'Range' header")
-    if unit != "bytes":
-        LOG.info("Client sent invalid range header: %s", range_raw_line)
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid unit for 'Range' header. Only 'bytes' ranges are supported.",
-        )
 
-    matches = re.match(r"^(\d+)-(\d+)?$", ranges_str)
+    try:
+        start = int(matches[1].lstrip("0") or "0") if matches[1] else None
+        end = int(matches[2].lstrip("0") or "0") if matches[2] else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid 'Range' header") from error
 
-    if matches is None:
-        LOG.info("Client sent invalid range header: %s", range_raw_line)
-        raise HTTPException(status_code=400, detail="Invalid 'Range' header.")
+    return start, end
 
-    start = int(matches[1])
-    end = None
-    if matches[2] is not None:
-        end = int(matches[2])
 
-    return (start, end)
+def resolve_range(
+    start: int | None, end: int | None, length: int
+) -> tuple[int, int]:
+    """Resolve an inclusive byte Range to in-bounds half-open coordinates."""
+    if start is None and end is not None and end > 0 and length > 0:
+        return max(0, length - end), length
+    if start is None or start >= length or (end is not None and end >= length):
+        LOG.info("Client sent byte range outside sequence bounds: %s-%s", start, end)
+        raise HTTPException(status_code=400, detail="Byte range is outside the sequence")
+    if end is None:
+        return start, length
+    if end < start:
+        raise HTTPException(status_code=416, detail="Byte range has start > end")
+    return start, end + 1
 
 
 _is_hex = re.compile("^[0-9a-fA-F]+$").search
 
 
-def id_to_sha(qid: str):
+def id_to_sha(qid: str) -> str | None:
     """
     Return a sha (TRUNC512) type query. If given an MD5 query id, will do a
     lookup for the SHA id.
     """
 
-    if len(qid) == 48 and _is_hex(qid):
-        return qid.lower()
-    if len(qid) == 32 and _is_hex(qid):
-        qid = qid.lower()
-        record = DB.Get(qid.encode())
-        if record is None:
-            return None
-        return record.decode("utf-8")
-
-    namespace = "ga4gh"
+    namespace = None
     if ":" in qid:
-        namespace, query = qid.split(":", maxsplit=1)
-        qid = query
+        prefix, qid = qid.split(":", maxsplit=1)
+        namespace = prefix.lower()
 
-    namespace = namespace.lower()
-
-    if namespace == "trunc512" and len(qid) == 48 and _is_hex(qid):
-        return qid
-    if namespace == "md5" and len(qid) == 32 and _is_hex(qid):
-        record = DB.Get(qid.encode())
-        if record is None:
-            return None
-        return record.decode("utf-8")
-    if namespace == "ga4gh" and (len(qid) == 32 or len(qid) == 35):
+    if namespace in (None, "trunc512") and len(qid) == 48 and _is_hex(qid):
+        return qid.lower()
+    if namespace in (None, "md5") and len(qid) == 32 and _is_hex(qid):
+        record = DB.Get(qid.lower().encode())
+        return record.decode("utf-8") if record is not None else None
+    if namespace in (None, "ga4gh") and len(qid) in (32, 35):
         return ga4gh_to_sha(qid)
 
     return None
@@ -426,7 +547,7 @@ async def root(request: Request):
 
     root_path = request.scope.get("root_path") or "/"
     root_path = root_path.rstrip("/")
-    doc_path = '/'.join((root_path, 'docs'))
+    doc_path = "/".join((root_path, "docs"))
 
     return HTMLResponse(f"""
         <html>
@@ -445,8 +566,7 @@ async def root(request: Request):
                 </ul>
             </body>
         </html>
-        """
-    )
+        """)
 
 
 # Serve the favicon
@@ -464,19 +584,29 @@ async def favicon():
 @app.get(
     "/sequence/service-info",
     response_model=RefgetServiceInfo,
+    response_class=RefgetJSONResponse,
+    responses=JSON_RESPONSES,
     tags=["Service info"],
 )
 @app.head(
     "/sequence/service-info",
     response_model=RefgetServiceInfo,
+    response_class=RefgetJSONResponse,
+    responses=JSON_RESPONSES,
     tags=["Service info"],
 )
-async def service_info() -> RefgetServiceInfo:
+async def service_info(response: Response, accept: Accept = None) -> RefgetServiceInfo:
     """
     Retrieve a RefgetServiceInfo describing the features this API deployment supports.
     """
+    require_acceptable_media_type(accept, REFGET_JSON_MEDIA_TYPE, "application/json")
+    response.headers["Vary"] = "Accept"
     return RefgetServiceInfo(
-        refget=Refget(circular_supported=True, algorithms=["md5", "ga4gh", "trunc512"]),
+        refget=Refget(
+            circular_supported=True,
+            algorithms=["md5", "ga4gh", "trunc512"],
+            identifier_types=[],
+        ),
         id="refget.infra.ebi.ac.uk",
         name="Refget server",
         type=ServiceType(group="org.ga4gh", artifact="refget", version="2.0.0"),
@@ -491,16 +621,28 @@ async def service_info() -> RefgetServiceInfo:
 @app.get(
     "/sequence/{qid}",
     response_model=str,
+    response_class=RefgetSequenceResponse,
+    responses={
+        **SEQUENCE_RESPONSES,
+        206: {
+            "description": "Partial sequence returned for a byte Range",
+            "content": {REFGET_MEDIA_TYPE: {"schema": {"type": "string"}}},
+            "headers": {"Content-Range": {"schema": {"type": "string"}}},
+        },
+    },
     tags=["Sequence retrieval"],
 )
 @app.head(
     "/sequence/{qid}",
     response_model=str,
+    response_class=RefgetSequenceResponse,
+    responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 @app.options(
     "/sequence/{qid}",
     response_model=str,
+    responses=SEQUENCE_RESPONSES,
     tags=["Sequence retrieval"],
 )
 async def sequence(
@@ -526,9 +668,10 @@ async def sequence(
             },
         },
     ),
-    start: Optional[Annotated[int, Field(ge=0)]] = None,
-    end: Optional[Annotated[int, Field(ge=0)]] = None,
+    start: Optional[Coordinate] = None,
+    end: Optional[Coordinate] = None,
     range_header: Optional[str] = Header(None, alias="Range"),
+    accept: Accept = None,
 ) -> StreamingResponse | PlainTextResponse:
     """
     Fetch and return sequence data for an identifier.
@@ -546,37 +689,18 @@ async def sequence(
     # 416 Range Not Satisfiable
     # 501: not implemented
 
-    if range_header:
-        if start or end:
+    query_slice = start is not None or end is not None
+    byte_range = None
+    if request.method == "GET" and range_header is not None:
+        if query_slice:
             LOG.info("Invalid client query with range and start/end")
             raise HTTPException(
                 status_code=400,
                 detail="Range request and start/end parameters are mutually exclusive",
             )
-        start, end = parse_range(range_header)
-
-        # In the following code, we don't want to care where this comes from.
-        # But for the range header, the end is inclusive, for refget, the end
-        # parameter is exclusive. Make this match the parameter semantic.
-        if end is not None:
-            end = end + 1
-
-        # Cannot support circular requests with range. But can only test this if start & end are defined
-        if start and end and start > end:
-            LOG.info("Invalid client query with start > end")
-            raise HTTPException(
-                status_code=416,
-                detail="Range request has start > end. Circular requests not supported as a range header",
-            )
-
-    if start is None:
-        start = 0
-    else:
-        start = int(start)
-
-    # Treat nonsensical requests first
-    if end and start == end:
-        return PlainTextResponse("", media_type=REFGET_MEDIA_TYPE)
+        byte_range = parse_range(range_header)
+    if request.method != "OPTIONS":
+        require_acceptable_media_type(accept, REFGET_MEDIA_TYPE, "text/plain")
 
     sha_id = id_to_sha(qid)
     if sha_id is None:
@@ -584,10 +708,21 @@ async def sequence(
         raise HTTPException(status_code=404, detail="Sequence ID not found")
 
     # Fetch data
-    path, seqstart, seqlength, _, _, is_circular = get_record(sha_id)
+    record = get_record(sha_id)
+    seqstart, seqlength = record.offset, record.length
 
-    # Treat range constraints
-    if start >= seqlength:
+    headers = {"Accept-Ranges": "none" if query_slice else "bytes", "Vary": "Accept"}
+    status_code = 200
+    if byte_range is not None:
+        start, end = resolve_range(*byte_range, seqlength)
+        if start != 0 or end != seqlength:
+            status_code = 206
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{seqlength}"
+            headers["Content-Length"] = str(end - start)
+
+    if start is None:
+        start = 0
+    if start > seqlength:
         LOG.info("Invalid client query with start > end of sequence")
         # Should be 422, but spec forces 400
         raise HTTPException(
@@ -597,41 +732,43 @@ async def sequence(
     if end is None:
         end = seqlength
 
+    # Validate the identifier and coordinate bounds before returning an empty range.
+    if end > seqlength:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested end is beyond end of sequence",
+        )
+
     # Refget encodes circular locations as start > end i.e. range goes through the
     # ori. Since sequences are held linear we split region into two requests
     #
     # 1). start to sequence length
     # 2). 0 to end
     if start > end:
-        if not is_circular:
+        if not record.is_circular:
             raise HTTPException(
-                status_code=416, detail="Requested range is not satisfiable for a linear sequence"
+                status_code=416,
+                detail="Requested range is not satisfiable for a linear sequence",
             )
 
-        LOG.debug(
-            f"Circular location detected: {start}-{end}. Splitting into two requests"
-        )
         regions = [((seqstart + start), (seqlength - start))]
         # End of 0 is a no-op
         if end != 0:
             regions.append((seqstart, end))
         total_seqlength = sum(region[1] for region in regions)
     else:
-        seqstart += start
-        seqlength -= start
-        end = end - start
-        seqlength = min(seqlength, end)
-        regions = [(seqstart, seqlength)]
-        total_seqlength = seqlength
+        total_seqlength = end - start
+        regions = [(seqstart + start, total_seqlength)]
 
     if total_seqlength == 0:
-        return PlainTextResponse("", media_type=REFGET_MEDIA_TYPE)
+        return RefgetSequenceResponse("", headers=headers)
 
     if request.method == "HEAD":
-        return PlainTextResponse(
+        headers["Content-Length"] = str(total_seqlength)
+        return RefgetSequenceResponse(
             content=None,
-            headers={"content-length": str(total_seqlength)},
-            media_type=REFGET_MEDIA_TYPE,
+            status_code=status_code,
+            headers=headers,
         )
     if request.method == "OPTIONS":
         return PlainTextResponse(
@@ -639,7 +776,7 @@ async def sequence(
             headers={"allow": "OPTIONS, GET, HEAD"},
         )
 
-    filename = os.path.join(SEQPATH, path)
+    filename = os.path.join(SEQPATH, record.path)
 
     if filename in CACHE:
         filehandle = CACHE[filename]
@@ -665,42 +802,53 @@ async def sequence(
         start, length = regions[0]
         content = read_zstd(filehandle, start, length)
 
-    return StreamingResponse(content, media_type=REFGET_MEDIA_TYPE)
+    return StreamingResponse(
+        content, status_code=status_code, headers=headers, media_type=REFGET_MEDIA_TYPE
+    )
 
 
 # sequence metadata
 @app.get(
     "/sequence/{qid}/metadata",
     response_model=Metadata,
+    response_class=RefgetJSONResponse,
+    responses=METADATA_RESPONSES,
     tags=["Sequence metadata"],
 )
 @app.head(
     "/sequence/{qid}/metadata",
     response_model=Metadata,
+    response_class=RefgetJSONResponse,
+    responses=METADATA_RESPONSES,
     tags=["Sequence metadata"],
 )
-async def metadata(qid: str) -> Metadata:
+async def metadata(qid: str, response: Response, accept: Accept = None) -> Metadata:
     """
     Return aliases, length and available hash types for a query hash.
     """
 
+    require_acceptable_media_type(accept, REFGET_JSON_MEDIA_TYPE, "application/json")
+    response.headers["Vary"] = "Accept"
     sha_id = id_to_sha(qid)
     if sha_id is None:
         LOG.info("ID not found: %s", qid)
         raise HTTPException(status_code=404, detail="Sequence ID not found")
 
-    _, _, seqlength, _, md5_id, _ = get_record(sha_id)
-
-    ga4gh_id = sha_to_ga4gh(sha_id)
+    record = get_record(sha_id)
+    names = json.loads(record.aliases_json) if record.aliases_json else [record.name]
 
     return Metadata(
         metadata=Metadata1(
             id=qid,
-            md5=md5_id,
+            md5=record.md5,
             trunc512=sha_id,
-            ga4gh=ga4gh_id,
-            length=seqlength,
-            aliases=[],
+            ga4gh=sha_to_ga4gh(sha_id),
+            length=record.length,
+            aliases=[
+                Alias(alias=name, naming_authority="ensembl")
+                for name in names
+                if name and name != "No data"
+            ],
         )
     )
 
