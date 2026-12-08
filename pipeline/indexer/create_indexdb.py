@@ -16,6 +16,7 @@
 # limitations under the License.
 
 import argparse
+import json
 import os
 import sys
 import re
@@ -47,18 +48,24 @@ def add_data(db, basedir, dirname):
 
                 is_circular = b"1" if circular.strip() == b"1" else b"0"
 
-                value = b"\t".join(
-                    [
-                        seqfile.encode('utf-8'),
-                        str(startpos).encode('utf-8'),
-                        length,
-                        name,
-                        md5,
-                        is_circular
-                    ]
-                )
+                fields = [
+                    seqfile.encode('utf-8'),
+                    str(startpos).encode('utf-8'),
+                    length,
+                    name,
+                    md5,
+                    is_circular,
+                ]
+                previous = db.Get(sha)
+                if previous is not None:
+                    previous_fields = previous.split(b"\t", maxsplit=6)
+                    names = {name.decode("utf-8"), previous_fields[3].decode("utf-8")}
+                    if len(previous_fields) > 6:
+                        names.update(json.loads(previous_fields[6]))
+                    if len(names) > 1:
+                        fields.append(json.dumps(sorted(names)).encode("ascii"))
                 db[md5] = sha
-                db[sha] = value
+                db[sha] = b"\t".join(fields)
                 startpos += int(length.decode('utf-8'))
 
 
